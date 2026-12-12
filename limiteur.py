@@ -17,6 +17,7 @@ from noms import nom_affiche
 CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "limites.json")
 MAX_ATTENTE = 1.0  # s de file d'attente avant de jeter le paquet (TCP ralentit alors)
 RAFALE = 0.05      # s de crédit accumulable
+DEFAUT = 50        # Mbit/s proposés pour une application sans limite
 
 
 class Shaper:
@@ -202,6 +203,14 @@ def interface(moteur):
     racine.geometry("940x520")
 
     colonnes = ("lim_down", "lim_up", "down", "up", "exes")
+    haut = ttk.Frame(racine)
+    haut.pack(fill="x", padx=8, pady=(8, 0))
+    ttk.Label(haut, text="Rechercher").pack(side="left", padx=(0, 6))
+    recherche = tk.StringVar()
+    champ = ttk.Entry(haut, textvariable=recherche)
+    champ.pack(side="left", fill="x", expand=True)
+    champ.focus_set()
+    lignes = []                            # toutes les applis, dans l'ordre, même masquées
     arbre = ttk.Treeview(racine, columns=colonnes)
     arbre.heading("#0", text="Application")
     for c, titre in zip(colonnes, ("Limite ↓ (Mbit/s)", "Limite ↑ (Mbit/s)", "↓ actuel", "↑ actuel")):
@@ -214,17 +223,18 @@ def interface(moteur):
 
     bas = ttk.Frame(racine)
     bas.pack(fill="x", padx=8, pady=(0, 8))
-    nom, down, up = tk.StringVar(), tk.StringVar(), tk.StringVar()
+    nom, down, up = tk.StringVar(), tk.StringVar(value=str(DEFAUT)), tk.StringVar(value=str(DEFAUT))
     for i, (titre, var, largeur) in enumerate((("Application", nom, 24), ("↓ Mbit/s", down, 8), ("↑ Mbit/s", up, 8))):
         ttk.Label(bas, text=titre).grid(row=0, column=i, sticky="w")
-        ttk.Entry(bas, textvariable=var, width=largeur).grid(row=1, column=i, padx=(0, 6))
+        ttk.Entry(bas, textvariable=var, width=largeur,
+                  state="readonly" if var is nom else "normal").grid(row=1, column=i, padx=(0, 6))
     etat = ttk.Label(racine, text="Arrêté")
 
     def choisir(_):
         sel = arbre.selection()
         if sel:
             nom.set(sel[0])
-            d, u = moteur.shaper.limites.get(sel[0], (0, 0))
+            d, u = moteur.shaper.limites.get(sel[0], (DEFAUT, DEFAUT))
             down.set(f"{d:g}")
             up.set(f"{u:g}")
 
@@ -260,6 +270,14 @@ def interface(moteur):
     etat.pack(anchor="w", padx=8, pady=(0, 6))
     arbre.bind("<<TreeviewSelect>>", choisir)
 
+    def filtrer(*_):
+        texte = recherche.get().strip().casefold()
+        visibles = [a for a in lignes
+                    if texte in f"{a} {arbre.set(a, 'exes')}".casefold()]
+        arbre.set_children("", *visibles)
+
+    recherche.trace_add("write", filtrer)
+
     avant = {}
     dernier = [time.monotonic()]
 
@@ -278,7 +296,7 @@ def interface(moteur):
                     pass
         apps.discard("")
         # retire les lignes renommées ou devenues inutiles
-        for ancienne in set(arbre.get_children()) - apps:
+        for ancienne in set(lignes) - apps:
             arbre.delete(ancienne)
         for app in sorted(apps):
             d, u = moteur.shaper.limites.get(app, (0, 0))
@@ -295,8 +313,8 @@ def interface(moteur):
         def rang(a):
             trafic = sum(total.get((a, s), 0) - avant.get((a, s), 0) for s in (False, True))
             return (a not in moteur.shaper.limites, -trafic, a.lower())
-        for i, app in enumerate(sorted(arbre.get_children(), key=rang)):
-            arbre.move(app, "", i)
+        lignes[:] = sorted(apps, key=rang)
+        filtrer()
         avant.clear()
         avant.update(total)
         bouton.config(text="Arrêter" if moteur.actif else "Démarrer")

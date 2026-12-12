@@ -6,7 +6,8 @@ partagée entre tous les programmes d'une même application.
 ## Lancer
 
 Windows 64 bits avec Python : double-cliquer sur `lancer.bat` (droits administrateur demandés).
-Entrer les limites en Mbit/s (0 = illimité), **Appliquer**, puis **Démarrer**.
+Rechercher une application, la sélectionner, ajuster les limites en Mbit/s
+(50 proposés par défaut, 0 = illimité), **Appliquer**, puis **Démarrer**.
 
 Fermer la fenêtre la cache ; l'icône près de l'horloge permet de la rouvrir ou de quitter.
 
