@@ -15,9 +15,43 @@ import psutil
 from noms import nom_affiche
 
 CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "limites.json")
+JOURNAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "erreur.log")
 MAX_ATTENTE = 1.0  # s de file d'attente avant de jeter le paquet (TCP ralentit alors)
 RAFALE = 0.05      # s de crédit accumulable
 DEFAUT = 50        # Mbit/s proposés pour une application sans limite
+
+
+def noter(erreur):
+    """Garde une trace : sous pythonw, aucune console n'affiche les erreurs."""
+    try:
+        with open(JOURNAL, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%d/%m %H:%M:%S')}  {erreur!r}\n")
+    except OSError:
+        pass
+
+
+def filtre_ports(cles):
+    """Filtre WinDivert limité aux ports locaux donnés {(proto, port)} ; None si aucun.
+
+    Le reste du trafic (dont le VPN) n'est jamais intercepté. WinDivert limite la longueur
+    d'un filtre : au-delà, les ports les plus proches sont fusionnés en plages (les paquets
+    en trop sont simplement réémis sans limite).
+    """
+    plages = [[proto, port, port] for proto, port in sorted(cles)]
+    cout = lambda: sum(1 if a == b else 2 for _, a, b in plages)
+    while cout() > 100:
+        i = min((i for i in range(len(plages) - 1) if plages[i][0] == plages[i + 1][0]),
+                key=lambda i: plages[i + 1][1] - plages[i][2])
+        plages[i][2] = plages.pop(i + 1)[2]
+    if not plages:
+        return None
+
+    def cote(sens, champ):
+        tests = [f"{p}.{champ} == {a}" if a == b else f"({p}.{champ} >= {a} and {p}.{champ} <= {b})"
+                 for p, a, b in plages]
+        return f"({sens} and ({' or '.join(tests)}))"
+
+    return f"not loopback and ({cote('outbound', 'SrcPort')} or {cote('inbound', 'DstPort')})"
 
 
 class Shaper:
@@ -75,15 +109,19 @@ class Moteur:
 
     def demarrer(self):
         import pydivert
-        self.w = pydivert.WinDivert("(tcp or udp) and not loopback")
-        self.w.open()
+        self.pydivert = pydivert
+        # poignée d'émission seule, de priorité basse : ses paquets ne sont pas recapturés
+        self.emetteur = pydivert.WinDivert("false", priority=-1000, flags=pydivert.Flag.SEND_ONLY)
+        self.emetteur.open()
+        self.w = None                      # capture, ouverte seulement s'il y a des ports à limiter
+        self.filtre = None
         self.actif = True
         self.erreur = None
         self.file = []
         self.ordre = itertools.count()
         self.cond = threading.Condition()
         self.threads = [threading.Thread(target=f, daemon=True)
-                        for f in (self._suivre_ports, self._recevoir, self._emettre)]
+                        for f in (self._suivre_ports, self._emettre)]
         for t in self.threads:
             t.start()
 
@@ -93,8 +131,29 @@ class Moteur:
         self.actif = False
         with self.cond:
             self.cond.notify_all()
-        self.threads[2].join(timeout=3)    # vide la file avant de fermer
-        self.w.close()                     # débloque recv()
+        for t in self.threads:             # vide la file avant de fermer
+            if t is not threading.current_thread():
+                t.join(timeout=3)
+        ancienne, self.w = self.w, None
+        if ancienne:
+            ancienne.close()               # débloque recv()
+        self.emetteur.close()
+
+    def actualiser_capture(self):
+        """Rouvre la capture quand les ports des applications limitées changent."""
+        limites = self.shaper.limites
+        filtre = filtre_ports({c for c, app in self.ports.copy().items() if app in limites})
+        if filtre == self.filtre or not self.actif:
+            return
+        nouvelle = None
+        if filtre:
+            nouvelle = self.pydivert.WinDivert(filtre)
+            nouvelle.open()
+        ancienne, self.w, self.filtre = self.w, nouvelle, filtre
+        if nouvelle:
+            threading.Thread(target=self._recevoir, args=(nouvelle,), daemon=True).start()
+        if ancienne:
+            ancienne.close()
 
     def _suivre_ports(self):
         while self.actif:
@@ -110,14 +169,19 @@ class Moteur:
                     table[("tcp" if c.type == 1 else "udp", c.laddr.port)] = nom
                 # on garde les anciens ports : les derniers paquets arrivent après la fermeture
                 self.ports.update(table)
+                self.actualiser_capture()
             except psutil.Error:
                 pass
+            except Exception as e:
+                self.erreur = str(e)
+                noter(e)
+                self.arreter()
             time.sleep(0.3)
 
-    def _recevoir(self):
+    def _recevoir(self, capture):
         try:
             while self.actif:
-                p = self.w.recv()
+                p = capture.recv()
                 sortant = p.is_outbound
                 proto = "tcp" if p.tcp else "udp"
                 port = p.src_port if sortant else p.dst_port
@@ -134,13 +198,14 @@ class Moteur:
                         heapq.heappush(self.file, (heure, next(self.ordre), p, app, sortant, taille))
                         self.cond.notify()
         except Exception as e:
-            if self.actif:
+            if self.actif and capture is self.w:   # sinon : capture remplacée
                 self.erreur = str(e)
+                noter(e)
                 self.arreter()
 
     def _envoyer(self, p, app, sortant, taille):
         try:
-            self.w.send(p)
+            self.emetteur.send(p)
             self.octets[(app, sortant)] += taille
         except OSError:
             pass  # interface disparue, paquet perdu
@@ -254,15 +319,24 @@ def interface(moteur):
         moteur.shaper.limites = limites
         with open(CONFIG, "w", encoding="utf-8") as f:
             json.dump(limites, f, indent=2)
+        if limites:
+            lancer()
+
+    def lancer():
+        if moteur.actif:
+            return
+        try:
+            moteur.demarrer()
+        except Exception as e:
+            noter(e)
+            moteur.erreur = str(e)
+            messagebox.showerror("Impossible de démarrer", str(e))
 
     def basculer():
         if moteur.actif:
             moteur.arreter()
         else:
-            try:
-                moteur.demarrer()
-            except Exception as e:
-                messagebox.showerror("Impossible de démarrer", str(e))
+            lancer()
 
     ttk.Button(bas, text="Appliquer", command=appliquer).grid(row=1, column=3)
     bouton = ttk.Button(bas, command=basculer)
@@ -288,12 +362,11 @@ def interface(moteur):
         total = dict(moteur.octets)
         apps = set(moteur.ports.copy().values()) | set(moteur.shaper.limites)
         apps |= {a for a, _ in total}
-        if not moteur.actif:
-            for p in psutil.process_iter():
-                try:
-                    apps.add(moteur.identifier(p))
-                except psutil.Error:
-                    pass
+        for p in psutil.process_iter():
+            try:
+                apps.add(moteur.identifier(p))
+            except psutil.Error:
+                pass
         apps.discard("")
         # retire les lignes renommées ou devenues inutiles
         for ancienne in set(lignes) - apps:
@@ -303,7 +376,9 @@ def interface(moteur):
             vals = [f"{d:g}" if d else "—", f"{u:g}" if u else "—"]
             for sortant in (False, True):
                 delta = total.get((app, sortant), 0) - avant.get((app, sortant), 0)
-                vals.append(f"{delta * 8 / 1e6 / duree:.2f}" if moteur.actif else "")
+                # seul le trafic des applications limitées est mesuré
+                mesure = moteur.actif and app in moteur.shaper.limites
+                vals.append(f"{delta * 8 / 1e6 / duree:.2f}" if mesure else "")
             vals.append(", ".join(sorted(moteur.exes.get(app, set()).copy(), key=str.lower)))
             if arbre.exists(app):
                 arbre.item(app, values=vals)
@@ -319,7 +394,7 @@ def interface(moteur):
         avant.update(total)
         bouton.config(text="Arrêter" if moteur.actif else "Démarrer")
         etat.config(text="Actif : limites appliquées" if moteur.actif
-                    else f"Arrêté{' : ' + moteur.erreur if moteur.erreur else ''}")
+                    else f"ARRÊTÉ, aucune limite appliquée{' : ' + moteur.erreur if moteur.erreur else ''}")
         racine.after(1000, rafraichir)
 
     actions = queue.Queue()
@@ -339,6 +414,8 @@ def interface(moteur):
     # fermer la fenêtre la cache seulement
     racine.protocol("WM_DELETE_WINDOW", racine.withdraw)
     ecouter()
+    if moteur.shaper.limites:
+        racine.after(100, lancer)          # réglages enregistrés : actifs dès l'ouverture
     rafraichir()
     racine.mainloop()
 
